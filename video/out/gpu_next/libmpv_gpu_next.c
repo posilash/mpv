@@ -178,8 +178,14 @@ static int render(struct render_backend *ctx, mpv_render_param *params,
         .color_space = pl_color_space_monitor,
     };
 
-    // There is no display to take a color space from and none to hint one to.
-    mppl_video_begin_frame(p->renderer, frame, (struct pl_color_space){0}, 0);
+    // There is no display to take a color space from and none to hint one to,
+    // so the client is the only one who can say what the target is.
+    struct pl_color_space target_csp = {0};
+    if (p->context->fns->target_csp)
+        p->context->fns->target_csp(p->context, &target_csp);
+    if (target_csp.transfer)
+        target.color_space = target_csp;
+    mppl_video_begin_frame(p->renderer, frame, target_csp, 0);
     struct mp_image_params target_params;
     if (mppl_video_render_frame(p->renderer, frame, &target, depth, NULL, &target_params))
         ctx->target_params = target_params;

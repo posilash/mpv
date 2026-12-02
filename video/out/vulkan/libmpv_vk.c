@@ -40,6 +40,7 @@ struct priv {
     bool held;
     // The FBO of the render call in progress, for done_frame().
     mpv_vulkan_fbo *fbo;
+    struct pl_color_space target_csp;
 };
 
 static int init(struct libmpv_gpu_context *ctx, mpv_render_param *params)
@@ -161,9 +162,27 @@ static int wrap_fbo(struct libmpv_gpu_context *ctx, mpv_render_param *params,
     }
 
     p->fbo = fbo;
+    p->target_csp = (struct pl_color_space) {0};
+    if (fbo->primaries || fbo->transfer) {
+        p->target_csp = (struct pl_color_space) {
+            .primaries = fbo->primaries,
+            .transfer = fbo->transfer,
+            .hdr = {
+                .min_luma = fbo->min_luma,
+                .max_luma = fbo->max_luma,
+            },
+        };
+    }
 
     *out = &p->target_ra;
     return 0;
+}
+
+static void target_csp(struct libmpv_gpu_context *ctx, struct pl_color_space *out)
+{
+    struct priv *p = ctx->priv;
+
+    *out = p->target_csp;
 }
 
 static void done_frame(struct libmpv_gpu_context *ctx, bool ds)
@@ -212,6 +231,7 @@ const struct libmpv_gpu_context_fns libmpv_gpu_context_vk = {
     .api_name = MPV_RENDER_API_TYPE_VULKAN,
     .init = init,
     .wrap_fbo = wrap_fbo,
+    .target_csp = target_csp,
     .done_frame = done_frame,
     .destroy = destroy,
 };

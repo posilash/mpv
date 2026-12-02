@@ -46,3 +46,4 @@ void libmpv_gpu_context_destroy(struct libmpv_gpu_context **pctx);
 
 extern const struct libmpv_gpu_context_fns libmpv_gpu_context_gl;
 extern const struct libmpv_gpu_context_fns libmpv_gpu_context_d3d11;
+extern const struct libmpv_gpu_context_fns libmpv_gpu_context_vk;

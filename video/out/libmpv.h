@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include "mpv/render.h"
 #include "vo.h"
+#include "video/mp_image.h"
 
 // Helper for finding a parameter value. It returns the direct pointer to the
 // value, and if not present, just returns the def argument. In particular, if
@@ -30,6 +31,10 @@ struct render_backend {
     // Set on init, immutable afterwards.
     int driver_caps;
     struct mp_hwdec_devices *hwdec_devs;
+
+    // What the last render() rendered for, as vo->target_params reports it.
+    // Zeroed if the backend does not know.
+    struct mp_image_params target_params;
 
     void *priv;
 };

@@ -55,6 +55,7 @@
 
 struct vo_priv {
     struct mpv_render_context *ctx; // immutable after init
+    struct mp_image_params target_params;
 };
 
 struct mpv_render_context {
@@ -429,6 +430,20 @@ int mpv_render_context_render(mpv_render_context *ctx, mpv_render_param *params)
     if (frame != &dummy)
         talloc_free(frame);
 
+    // render() ran outside the lock; ctx->vo is only known to be alive under
+    // it, since uninit() clears it there first.
+    if (do_render && err >= 0 && ctx->renderer->target_params.w) {
+        mp_mutex_lock(&ctx->lock);
+        if (ctx->vo) {
+            struct vo_priv *vp = ctx->vo->priv;
+            mp_mutex_lock(&ctx->vo->params_mutex);
+            vp->target_params = ctx->renderer->target_params;
+            ctx->vo->target_params = &vp->target_params;
+            mp_mutex_unlock(&ctx->vo->params_mutex);
+        }
+        mp_mutex_unlock(&ctx->lock);
+    }
+
     if (GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
                              int, 1))
     {
@@ -715,6 +730,10 @@ static void uninit(struct vo *vo)
     struct mpv_render_context *ctx = p->ctx;
 
     control(vo, VOCTRL_UNINIT, NULL);
+
+    mp_mutex_lock(&vo->params_mutex);
+    vo->target_params = NULL;
+    mp_mutex_unlock(&vo->params_mutex);
 
     mp_mutex_lock(&ctx->lock);
 

@@ -2,6 +2,7 @@
 
 #include "video/out/libmpv.h"
 
+struct pl_color_space;
 struct ra_tex;
 
 struct libmpv_gpu_context {
@@ -29,6 +30,10 @@ struct libmpv_gpu_context_fns {
     // This does not need to care about generic attributes, like flipping.
     int (*wrap_fbo)(struct libmpv_gpu_context *ctx, mpv_render_param *params,
                     struct ra_tex **out);
+    // Optional. The colour space of the surface last returned by wrap_fbo(),
+    // as the client declared it. Zeroed when it declared none. Through the
+    // render API mpv owns no swapchain to take this from or to hint it to.
+    void (*target_csp)(struct libmpv_gpu_context *ctx, struct pl_color_space *out);
     // Signal that the ra_tex object obtained with wrap_fbo is no longer used.
     // For certain backends, this might also be used to signal the end of
     // rendering (like OpenGL doing weird crap).
@@ -37,5 +42,13 @@ struct libmpv_gpu_context_fns {
     void (*destroy)(struct libmpv_gpu_context *ctx);
 };
 
+// Create the context for the MPV_RENDER_PARAM_API_TYPE API.
+// Returns a libmpv error code.
+int libmpv_gpu_context_create(struct mpv_global *global, struct mp_log *log,
+                              mpv_render_param *params,
+                              struct libmpv_gpu_context **out);
+void libmpv_gpu_context_destroy(struct libmpv_gpu_context **pctx);
+
 extern const struct libmpv_gpu_context_fns libmpv_gpu_context_gl;
 extern const struct libmpv_gpu_context_fns libmpv_gpu_context_d3d11;
+extern const struct libmpv_gpu_context_fns libmpv_gpu_context_vk;

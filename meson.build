@@ -270,6 +270,7 @@ sources = files(
     'video/out/vo_gpu_next.c',
     'video/out/gpu_next/context.c',
     'video/out/gpu_next/libmpv_gpu_next.c',
+    'video/out/gpu_next/video.c',
 
     ## osdep
     'osdep/io.c',
@@ -400,6 +401,7 @@ if not features['win32-threads']
                                          'pthread_condattr_setclock',
                                          args: '-D_GNU_SOURCE',
                                          dependencies: pthreads)}
+    features += {'pr-set-timerslack': cc.has_header_symbol('sys/prctl.h', 'PR_SET_TIMERSLACK')}
     dependencies += pthreads
 endif
 
@@ -1334,7 +1336,6 @@ if features['gl']
                      'video/out/opengl/context.c',
                      'video/out/opengl/formats.c',
                      'video/out/opengl/libmpv_gl.c',
-                     'video/out/gpu_next/libmpv_gl_pl.c',
                      'video/out/opengl/ra_gl.c',
                      'video/out/opengl/utils.c')
 elif not features['gl'] and get_option('gl').enabled()
@@ -1355,9 +1356,9 @@ features += {'vulkan': vulkan.found() and (vulkan.type_name() == 'internal' or
                                             dependencies: vulkan))}
 if features['vulkan']
     dependencies += vulkan
-    sources += files('video/out/gpu_next/libmpv_vk_pl.c',
-                     'video/out/hwdec/hwdec_vulkan.c',
+    sources += files('video/out/hwdec/hwdec_vulkan.c',
                      'video/out/vulkan/context.c',
+                     'video/out/vulkan/libmpv_vk.c',
                      'video/out/vulkan/utils.c',
                      'video/filter/vf_gpu_vulkan.c')
 endif
@@ -1644,6 +1645,7 @@ if features['cocoa'] and features['swift']
                            'osdep/mac/event_helper.swift',
                            'osdep/mac/input_helper.swift',
                            'osdep/mac/log_helper.swift',
+                           'osdep/mac/menu.swift',
                            'osdep/mac/menu_bar.swift',
                            'osdep/mac/option_helper.swift',
                            'osdep/mac/precise_timer.swift',
@@ -1652,6 +1654,7 @@ if features['cocoa'] and features['swift']
                            'osdep/mac/swift_extensions.swift',
                            'osdep/mac/type_helper.swift',
                            'video/out/mac/common.swift',
+                           'video/out/mac/menu_context.swift',
                            'video/out/mac/title_bar.swift',
                            'video/out/mac/view.swift',
                            'video/out/mac/window.swift')
@@ -1855,7 +1858,7 @@ if get_option('libmpv')
 
     headers = ['include/mpv/client.h', 'include/mpv/render.h',
                'include/mpv/render_d3d11.h', 'include/mpv/render_gl.h',
-               'include/mpv/stream_cb.h']
+               'include/mpv/render_vk.h', 'include/mpv/stream_cb.h']
     install_headers(headers, subdir: 'mpv')
 
     # Allow projects to build with libmpv by cloning into ./subprojects/mpv

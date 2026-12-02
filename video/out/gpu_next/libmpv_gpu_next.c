@@ -12,216 +12,241 @@
  * GNU Lesser General Public License for more details.
  *
  * You should have received a copy of the GNU Lesser General Public
- * License along with mpv.  If not, see <https://www.gnu.org/licenses/>.
+ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include "config.h"
-
-#include "common/common.h"
-#include "libmpv_gpu_next.h"
-#include "renderer.h"
-#include "video/out/gpu/hwdec.h"
+#include "context.h"
+#include "video.h"
+#include "misc/bstr.h"
+#include "video/hwdec.h"
+#include "video/mp_image.h"
+#include "video/out/gpu/context.h"
+#include "video/out/gpu/libmpv_gpu.h"
 #include "video/out/libmpv.h"
 
-// gpu-next render backend for the libmpv render API.
-//
-// This is deliberately thin. All rendering lives in the gpu-next renderer
-// (video/out/gpu_next/renderer.h), shared verbatim with vo_gpu_next; the only
-// thing this file adds is turning the client's render target into a pl_frame
-// and driving the renderer's lifecycle from render_backend_fns.
+struct priv {
+    struct libmpv_gpu_context *context;
+    struct gpu_ctx *gpu_ctx;
+    struct mppl_video *renderer;
 
-static const struct libmpv_gpu_next_context_fns *context_backends[] = {
-#if HAVE_GL
-    &libmpv_gpu_next_context_gl,
-#endif
-#if HAVE_VULKAN
-    &libmpv_gpu_next_context_vk,
-#endif
-    NULL
+    // From MPV_RENDER_PARAM_ICC_PROFILE
+    bstr icc_profile;
 };
-
-// `struct priv` here is the gpu-next renderer handle, which is opaque outside
-// vo_gpu_next.c, so it can only be held by pointer.
-struct backend_priv {
-    struct libmpv_gpu_next_context *context;
-    struct priv *renderer;
-    struct vo *vo;
-};
-
-static void destroy(struct render_backend *ctx)
-{
-    struct backend_priv *p = ctx->priv;
-    if (!p)
-        return;
-
-    if (p->renderer) {
-        gpu_next_renderer_uninit(p->renderer, ctx->hwdec_devs);
-        talloc_free(p->renderer);
-        p->renderer = NULL;
-    }
-
-    hwdec_devices_destroy(ctx->hwdec_devs);
-    ctx->hwdec_devs = NULL;
-
-    if (p->context) {
-        p->context->fns->destroy(p->context);
-        talloc_free(p->context->priv);
-        talloc_free(p->context);
-        p->context = NULL;
-    }
-}
 
 static int init(struct render_backend *ctx, mpv_render_param *params)
 {
-    ctx->priv = talloc_zero(NULL, struct backend_priv);
-    struct backend_priv *p = ctx->priv;
+    ctx->priv = talloc_zero(NULL, struct priv);
+    struct priv *p = ctx->priv;
 
-    char *api = get_mpv_render_param(params, MPV_RENDER_PARAM_API_TYPE, NULL);
-    if (!api)
-        return MPV_ERROR_INVALID_PARAMETER;
-
-    for (int n = 0; context_backends[n]; n++) {
-        const struct libmpv_gpu_next_context_fns *backend = context_backends[n];
-        if (strcmp(backend->api_name, api) == 0) {
-            p->context = talloc_zero(NULL, struct libmpv_gpu_next_context);
-            *p->context = (struct libmpv_gpu_next_context){
-                .global = ctx->global,
-                .log = ctx->log,
-                .fns = backend,
-            };
-            break;
-        }
-    }
-
-    if (!p->context)
-        return MPV_ERROR_NOT_IMPLEMENTED;
-
-    int err = p->context->fns->init(p->context, params);
+    int err = libmpv_gpu_context_create(ctx->global, ctx->log, params, &p->context);
     if (err < 0)
         return err;
 
-    p->renderer = gpu_next_renderer_alloc(NULL);
-    gpu_next_renderer_preinit(p->renderer, ctx->global, ctx->log,
-                              "libmpv/gpu-next");
+    bool probing = !get_mpv_render_param(params, MPV_RENDER_PARAM_RENDERER, NULL);
+    p->gpu_ctx = gpu_ctx_create(ctx->log, p->context->ra_ctx, probing);
+    if (!p->gpu_ctx)
+        return probing ? MPV_ERROR_NOT_IMPLEMENTED : MPV_ERROR_UNSUPPORTED;
+
+    p->renderer = mppl_video_init(ctx->log, ctx->global, p->gpu_ctx);
 
     ctx->hwdec_devs = hwdec_devices_create();
-    // true: there is no lazy hwdec loader on this path, so interops have to be
-    // loaded up front or hardware decoding never becomes available.
-    if (!gpu_next_renderer_init_gpu(p->renderer, p->context->pllog,
-                                    p->context->gpu, p->context->ra_ctx,
-                                    ctx->hwdec_devs, true))
-        return MPV_ERROR_UNSUPPORTED;
-
+    mppl_video_init_hwdecs(p->renderer, ctx->hwdec_devs, true);
     ctx->driver_caps = VO_CAP_ROTATE90 | VO_CAP_VFLIP;
     return 0;
 }
 
 static bool check_format(struct render_backend *ctx, int imgfmt)
 {
-    struct backend_priv *p = ctx->priv;
-    return gpu_next_renderer_check_format(p->renderer, imgfmt);
+    struct priv *p = ctx->priv;
+
+    return mppl_video_check_format(p->renderer, imgfmt);
+}
+
+// The profile is used with icc-profile-auto only, and the renderer unloads it
+// whenever its options change.
+static void update_icc_profile(struct priv *p)
+{
+    if (mppl_video_icc_auto_enabled(p->renderer))
+        mppl_video_set_icc_profile(p->renderer, bstrdup(NULL, p->icc_profile));
+}
+
+static int set_parameter(struct render_backend *ctx, mpv_render_param param)
+{
+    struct priv *p = ctx->priv;
+
+    switch (param.type) {
+    case MPV_RENDER_PARAM_ICC_PROFILE: {
+        mpv_byte_array *data = param.data;
+        talloc_free(p->icc_profile.start);
+        p->icc_profile = bstrdup(p, (bstr){data->data, data->size});
+        update_icc_profile(p);
+        return 0;
+    }
+    default:
+        return MPV_ERROR_NOT_IMPLEMENTED;
+    }
 }
 
 static void reconfig(struct render_backend *ctx, struct mp_image_params *params)
 {
-    // Nothing to do: unlike gl_video, the gpu-next renderer derives everything
-    // it needs from the frames themselves.
+    struct priv *p = ctx->priv;
+
+    // There are no params when the VO is gone, and the video with it.
+    if (!params->imgfmt)
+        mppl_video_flush(p->renderer);
+    mppl_video_config(p->renderer, params);
 }
 
 static void reset(struct render_backend *ctx)
 {
-    struct backend_priv *p = ctx->priv;
-    gpu_next_renderer_reset(p->renderer);
+    struct priv *p = ctx->priv;
+
+    mppl_video_reset(p->renderer);
 }
 
-static void vo_detached(struct render_backend *ctx)
+static void set_paused(struct render_backend *ctx, bool paused)
 {
-    struct backend_priv *p = ctx->priv;
-    gpu_next_renderer_drop_queue(p->renderer);
+    struct priv *p = ctx->priv;
+
+    mppl_video_set_paused(p->renderer, paused);
 }
 
 static void update_external(struct render_backend *ctx, struct vo *vo)
 {
-    struct backend_priv *p = ctx->priv;
+    struct priv *p = ctx->priv;
 
-    // The renderer needs a VO for the OSD and for reporting target parameters
-    // back to the player. It may legitimately be NULL between files.
-    p->vo = vo;
-    gpu_next_renderer_set_vo(p->renderer, vo);
-    gpu_next_renderer_configure_queue(p->renderer, vo);
+    mppl_video_set_osd_source(p->renderer, vo ? vo->osd : NULL);
+    mppl_video_reload_options(p->renderer);
+    update_icc_profile(p);
+    if (vo)
+        mppl_video_configure_queue(p->renderer, vo);
 }
 
 static void resize(struct render_backend *ctx, struct mp_rect *src,
                    struct mp_rect *dst, struct mp_osd_res *osd)
 {
-    struct backend_priv *p = ctx->priv;
-    gpu_next_renderer_resize(p->renderer, src, dst, osd);
+    struct priv *p = ctx->priv;
+
+    mppl_video_resize(p->renderer, *src, *dst, *osd);
 }
 
 static int get_target_size(struct render_backend *ctx, mpv_render_param *params,
                            int *out_w, int *out_h)
 {
-    struct backend_priv *p = ctx->priv;
+    struct priv *p = ctx->priv;
 
-    // Wrapping the target is cheap, and cheaper than a second entry point.
-    struct pl_frame target;
-    int err = p->context->fns->wrap_fbo(p->context, params, &target);
+    struct ra_tex *tex;
+    int err = p->context->fns->wrap_fbo(p->context, params, &tex);
     if (err < 0)
         return err;
-
-    *out_w = target.planes[0].texture->params.w;
-    *out_h = target.planes[0].texture->params.h;
+    *out_w = tex->params.w;
+    *out_h = tex->params.h;
     return 0;
 }
 
 static int render(struct render_backend *ctx, mpv_render_param *params,
                   struct vo_frame *frame)
 {
-    struct backend_priv *p = ctx->priv;
+    struct priv *p = ctx->priv;
+    struct ra *ra = p->context->ra_ctx->ra;
+    pl_gpu gpu = p->gpu_ctx->gpu;
 
-    struct pl_frame target;
-    int err = p->context->fns->wrap_fbo(p->context, params, &target);
+    struct ra_tex *tex;
+    int err = p->context->fns->wrap_fbo(p->context, params, &tex);
     if (err < 0)
         return err;
 
-    // What the client said its target is; wrap_fbo() just set it. Zeroed
-    // means it did not say, and the renderer falls back as vo_gpu_next does
-    // for backends without target_csp().
-    gpu_next_renderer_render(p->renderer, frame, &target,
-                             p->context->target_csp);
+    pl_tex fbo = gpu_ctx_wrap_ra_tex(gpu, ra, tex);
+    if (!fbo) {
+        p->context->fns->done_frame(p->context, frame->display_synced);
+        return MPV_ERROR_UNSUPPORTED;
+    }
 
-    if (p->context->fns->finish_target)
-        p->context->fns->finish_target(p->context, params);
+    int depth = GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_DEPTH, int, 0);
+    int fbo_depth = fbo->params.format->component_depth[0];
+    struct pl_swapchain_frame target = {
+        .fbo = fbo,
+        .flipped = GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_FLIP_Y, int, 0),
+        .color_repr = {
+            .sys = PL_COLOR_SYSTEM_RGB,
+            .levels = PL_COLOR_LEVELS_FULL,
+            .bits = {
+                .sample_depth = fbo_depth,
+                .color_depth = fbo_depth,
+            },
+        },
+        .color_space = pl_color_space_monitor,
+    };
+
+    // There is no display to take a color space from and none to hint one to,
+    // so the client is the only one who can say what the target is.
+    struct pl_color_space target_csp = {0};
+    if (p->context->fns->target_csp)
+        p->context->fns->target_csp(p->context, &target_csp);
+    if (target_csp.transfer)
+        target.color_space = target_csp;
+    mppl_video_begin_frame(p->renderer, frame, target_csp, 0);
+    struct mp_image_params target_params;
+    if (mppl_video_render_frame(p->renderer, frame, &target, depth, NULL, &target_params))
+        ctx->target_params = target_params;
+
+    gpu_ctx_unwrap_ra_tex(gpu, ra, &fbo);
     p->context->fns->done_frame(p->context, frame->display_synced);
+
     return 0;
 }
 
 static struct mp_image *get_image(struct render_backend *ctx, int imgfmt,
                                   int w, int h, int stride_align, int flags)
 {
-    struct backend_priv *p = ctx->priv;
-    return gpu_next_renderer_get_image(p->renderer, imgfmt, w, h, stride_align,
-                                       flags);
+    struct priv *p = ctx->priv;
+
+    return mppl_video_get_image(p->renderer, imgfmt, w, h, stride_align, flags);
+}
+
+static void screenshot(struct render_backend *ctx, struct vo_frame *frame,
+                       struct voctrl_screenshot *args)
+{
+    struct priv *p = ctx->priv;
+
+    mppl_video_screenshot(p->renderer, args);
 }
 
 static void perfdata(struct render_backend *ctx,
                      struct voctrl_performance_data *out)
 {
-    struct backend_priv *p = ctx->priv;
-    gpu_next_renderer_perfdata(p->renderer, out);
+    struct priv *p = ctx->priv;
+
+    mppl_video_perfdata(p->renderer, out);
+}
+
+static void destroy(struct render_backend *ctx)
+{
+    struct priv *p = ctx->priv;
+
+    if (p->renderer)
+        mppl_video_uninit(p->renderer);
+
+    hwdec_devices_destroy(ctx->hwdec_devs);
+
+    gpu_ctx_destroy(&p->gpu_ctx);
+    libmpv_gpu_context_destroy(&p->context);
 }
 
 const struct render_backend_fns render_backend_gpu_next = {
+    .renderer = MPV_RENDER_RENDERER_GPU_NEXT,
     .init = init,
     .check_format = check_format,
+    .set_parameter = set_parameter,
     .reconfig = reconfig,
     .reset = reset,
-    .vo_detached = vo_detached,
+    .set_paused = set_paused,
     .update_external = update_external,
     .resize = resize,
     .get_target_size = get_target_size,
     .render = render,
     .get_image = get_image,
+    .screenshot = screenshot,
     .perfdata = perfdata,
     .destroy = destroy,
 };

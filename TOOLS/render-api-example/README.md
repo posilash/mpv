@@ -16,12 +16,12 @@ Against an in-tree build:
 
 ## Use
 
-    ./render_test <api-type> <file> [frames]
+    ./render_test <renderer> <file> [frames]
 
-`api-type` is `opengl` for the legacy gl_video renderer, or `opengl-next` for
-the libplacebo (vo=gpu-next) renderer.
+`renderer` is passed as MPV_RENDER_PARAM_RENDERER: `gpu` for the legacy
+gl_video renderer, or `gpu-next` for the libplacebo (vo=gpu-next) renderer.
 
-    ./render_test opengl-next test.mkv 10
+    ./render_test gpu-next test.mkv 10
 
 It exits non-zero if no frames render, if every frame comes back blank, or if
 the target is mostly purple, which is how vo_gpu_next signals a failed frame. On
@@ -53,3 +53,8 @@ libplacebo's `pl_vulkan_required_features` must be enabled (`hostQueryReset`
 among them), and `mpv_vulkan_fbo.signal_semaphore` must be set so the
 application can tell when rendering has finished. mpv logs which feature is
 missing when the import fails.
+
+`TEST_PRIM` and `TEST_TRC` declare the target's colour space, as
+`pl_color_primaries` and `pl_color_transfer` values; `6` and `12` are BT.2020
+PQ. The test prints `video-target-params` for the last frame, which shows what
+mpv rendered for.

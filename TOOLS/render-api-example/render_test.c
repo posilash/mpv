@@ -4,8 +4,8 @@
 // an FBO, and reads the result back. Used to check that a render backend
 // actually produces pixels -- "it compiles" says nothing about a renderer.
 //
-// usage: rendertest <api-type> <file> [frames]
-//   api-type: "opengl" (legacy vo_gpu renderer) or "opengl-next" (libplacebo)
+// usage: rendertest <renderer> <file> [frames]
+//   renderer: "gpu" (legacy vo_gpu renderer) or "gpu-next" (libplacebo)
 
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
@@ -42,8 +42,8 @@ static void die(const char *msg)
 int main(int argc, char **argv)
 {
     if (argc < 3)
-        die("usage: rendertest <api-type> <file> [frames]");
-    const char *api  = argv[1];
+        die("usage: rendertest <renderer> <file> [frames]");
+    const char *api  = argv[1];  // the renderer; the API is always OpenGL
     const char *file = argv[2];
     int want_frames  = argc > 3 ? atoi(argv[3]) : 10;
 
@@ -118,7 +118,8 @@ int main(int argc, char **argv)
     mpv_opengl_init_params gl_init = { .get_proc_address = get_proc };
     int advanced = atoi(getenv("TEST_ADVANCED") ?: "1");
     mpv_render_param cparams[] = {
-        { MPV_RENDER_PARAM_API_TYPE, (void *) api },
+        { MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_API_TYPE_OPENGL },
+        { MPV_RENDER_PARAM_RENDERER, (void *) api },
         { MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl_init },
         { MPV_RENDER_PARAM_ADVANCED_CONTROL, &advanced },
         { 0 }
@@ -130,7 +131,7 @@ int main(int argc, char **argv)
                 api, mpv_error_string(err));
         return 1;
     }
-    printf("render context created with api-type=%s advanced_control=%d\n",
+    printf("render context created with renderer=%s advanced_control=%d\n",
            api, advanced);
 
     const char *cmd[] = { "loadfile", file, NULL };

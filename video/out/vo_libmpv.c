@@ -55,6 +55,7 @@
 
 struct vo_priv {
     struct mpv_render_context *ctx; // immutable after init
+    struct mp_image_params target_params;
 };
 
 struct mpv_render_context {
@@ -98,9 +99,11 @@ struct mpv_render_context {
     bool need_reconfig;
     bool need_resize;
     bool need_reset;
-    bool vo_detached;
     bool need_update_external;
+    bool paused;
     struct vo *vo;
+    uint64_t frame_id_offset;       // added to the frame IDs of the VO
+    uint64_t last_frame_id;         // highest ID a frame was passed on with
 
     // --- Mostly immutable after init.
     struct mp_hwdec_devices *hwdec_devs;
@@ -186,8 +189,13 @@ int mpv_render_context_create(mpv_render_context **res, mpv_handle *mpv,
     if (GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_ADVANCED_CONTROL, int, 0))
         ctx->advanced_control = true;
 
+    char *renderer = get_mpv_render_param(params, MPV_RENDER_PARAM_RENDERER, NULL);
+
     int err = MPV_ERROR_NOT_IMPLEMENTED;
     for (int n = 0; render_backends[n]; n++) {
+        const char *name = render_backends[n]->renderer;
+        if (name && renderer && strcmp(name, renderer) != 0)
+            continue;
         ctx->renderer = talloc_zero(NULL, struct render_backend);
         *ctx->renderer = (struct render_backend){
             .global = ctx->global,
@@ -208,6 +216,9 @@ int mpv_render_context_create(mpv_render_context **res, mpv_handle *mpv,
         mpv_render_context_free(ctx);
         return err;
     }
+
+    if (ctx->renderer->fns->renderer)
+        MP_VERBOSE(ctx, "Using the %s renderer.\n", ctx->renderer->fns->renderer);
 
     ctx->hwdec_devs = ctx->renderer->hwdec_devs;
 
@@ -374,6 +385,9 @@ int mpv_render_context_render(mpv_render_context *ctx, mpv_render_param *params)
         ctx->renderer->fns->reconfig(ctx->renderer, &ctx->img_params);
     ctx->need_reconfig = false;
 
+    if (ctx->renderer->fns->set_paused)
+        ctx->renderer->fns->set_paused(ctx->renderer, ctx->paused);
+
     if (ctx->need_update_external)
         ctx->renderer->fns->update_external(ctx->renderer, ctx->vo);
     ctx->need_update_external = false;
@@ -384,10 +398,6 @@ int mpv_render_context_render(mpv_render_context *ctx, mpv_render_param *params)
             ctx->cur_frame->still = true;
     }
     ctx->need_reset = false;
-
-    if (ctx->vo_detached && ctx->renderer->fns->vo_detached)
-        ctx->renderer->fns->vo_detached(ctx->renderer);
-    ctx->vo_detached = false;
 
     struct vo_frame *frame = ctx->next_frame;
     int64_t wait_present_count = ctx->present_count;
@@ -420,15 +430,21 @@ int mpv_render_context_render(mpv_render_context *ctx, mpv_render_param *params)
     if (frame != &dummy)
         talloc_free(frame);
 
-    // Only pace the caller when it opted into driving mpv's timing
-    // (MPV_RENDER_PARAM_ADVANCED_CONTROL). Without it, render() just draws
-    // the current frame and returns: the VO thread free-runs its own frame
-    // timing (vo.c waits until target time before flip_page()), and blocking
-    // the client here until that point would make every render call last a
-    // full frame interval for no benefit -- simple clients sample frames via
-    // the update callback and present on their own schedule.
-    if (ctx->advanced_control &&
-        GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+    // render() ran outside the lock; ctx->vo is only known to be alive under
+    // it, since uninit() clears it there first.
+    if (do_render && err >= 0 && ctx->renderer->target_params.w) {
+        mp_mutex_lock(&ctx->lock);
+        if (ctx->vo) {
+            struct vo_priv *vp = ctx->vo->priv;
+            mp_mutex_lock(&ctx->vo->params_mutex);
+            vp->target_params = ctx->renderer->target_params;
+            ctx->vo->target_params = &vp->target_params;
+            mp_mutex_unlock(&ctx->vo->params_mutex);
+        }
+        mp_mutex_unlock(&ctx->lock);
+    }
+
+    if (GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
                              int, 1))
     {
         mp_mutex_lock(&ctx->lock);
@@ -507,6 +523,10 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     mp_mutex_lock(&ctx->lock);
     mp_assert(!ctx->next_frame);
     ctx->next_frame = vo_frame_ref(frame);
+    if (frame->num_frames) {
+        ctx->next_frame->frame_id += ctx->frame_id_offset;
+        ctx->last_frame_id = ctx->next_frame->frame_id + frame->num_frames - 1;
+    }
     ctx->expected_flip_count = ctx->flip_count + 1;
     ctx->redrawing = frame->redraw || !frame->current;
     mp_mutex_unlock(&ctx->lock);
@@ -625,7 +645,15 @@ static int control(struct vo *vo, uint32_t request, void *data)
         vo->want_redraw = true;
         return VO_TRUE;
     case VOCTRL_PAUSE:
+        mp_mutex_lock(&ctx->lock);
+        ctx->paused = true;
+        mp_mutex_unlock(&ctx->lock);
         vo->want_redraw = true;
+        return VO_TRUE;
+    case VOCTRL_RESUME:
+        mp_mutex_lock(&ctx->lock);
+        ctx->paused = false;
+        mp_mutex_unlock(&ctx->lock);
         return VO_TRUE;
     case VOCTRL_SET_PANSCAN:
         mp_mutex_lock(&ctx->lock);
@@ -703,6 +731,10 @@ static void uninit(struct vo *vo)
 
     control(vo, VOCTRL_UNINIT, NULL);
 
+    mp_mutex_lock(&vo->params_mutex);
+    vo->target_params = NULL;
+    mp_mutex_unlock(&vo->params_mutex);
+
     mp_mutex_lock(&ctx->lock);
 
     forget_frames(ctx, true);
@@ -711,8 +743,9 @@ static void uninit(struct vo *vo)
     ctx->need_resize = true;
     ctx->need_update_external = true;
     ctx->need_reset = true;
-    ctx->vo_detached = true;
+    ctx->paused = false;
     ctx->vo = NULL;
+    ctx->frame_id_offset = ctx->last_frame_id;
 
     // The following do not normally need ctx->lock, however, ctx itself may
     // become invalid once we release ctx->lock.

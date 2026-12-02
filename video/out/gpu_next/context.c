@@ -66,6 +66,14 @@ static bool create_gpu(struct gpu_ctx *ctx, bool probing)
     if (!ctx->pllog)
         return false;
 
+    // A libplacebo ra already has its pl_gpu, owned by whoever created the ra
+    // (the libmpv Vulkan context, which imports the client's device).
+    pl_gpu pl_ra_gpu = ra_pl_get(ctx->ra_ctx->ra);
+    if (pl_ra_gpu) {
+        ctx->gpu = pl_ra_gpu;
+        return true;
+    }
+
     mppl_log_set_probing(ctx->pllog, probing);
 
 #if HAVE_D3D11 && defined(PL_HAVE_D3D11)

@@ -262,6 +262,15 @@ int main(int argc, char **argv)
     mpv_set_option_string(mpv, "msg-level", getenv("TEST_MSG") ?: "all=info");
     mpv_set_option_string(mpv, "audio", "no");
     mpv_set_option_string(mpv, "vo", "libmpv");
+    // TEST_OPTS: "name=value;name=value", e.g. target-prim=bt.2020;target-trc=pq
+    char *opts = getenv("TEST_OPTS") ? strdup(getenv("TEST_OPTS")) : NULL;
+    for (char *kv = opts ? strtok(opts, ";") : NULL; kv; kv = strtok(NULL, ";")) {
+        char *eq = strchr(kv, '=');
+        if (!eq) die("TEST_OPTS: expected name=value");
+        *eq = '\0';
+        if (mpv_set_option_string(mpv, kv, eq + 1) < 0) die("TEST_OPTS: rejected option");
+    }
+    free(opts);
     const char *hw = getenv("TEST_HWDEC");
     if (hw) mpv_set_option_string(mpv, "hwdec", hw);
     if (mpv_initialize(mpv) < 0) die("mpv_initialize");
@@ -322,10 +331,6 @@ int main(int argc, char **argv)
             .layout = VK_IMAGE_LAYOUT_UNDEFINED,
             .out_layout = VK_IMAGE_LAYOUT_UNDEFINED,
             .signal_semaphore = done_sem,
-            // Optional target colour space, as pl_color_primaries and
-            // pl_color_transfer values (e.g. 6 and 12 for BT.2020 PQ).
-            .primaries = atoi(getenv("TEST_PRIM") ?: "0"),
-            .transfer = atoi(getenv("TEST_TRC") ?: "0"),
         };
         mpv_render_param rp[] = {
             { MPV_RENDER_PARAM_VULKAN_FBO, &fbo },
@@ -350,9 +355,6 @@ int main(int argc, char **argv)
             printf("frame %d: mean luma %.1f, purple %d/%d, out_layout=%d\n",
                    rendered, (double) sum / (W * H * 3), purple, W * H,
                    (int) fbo.out_layout);
-            char *target = mpv_get_property_string(mpv, "video-target-params");
-            printf("video-target-params: %s\n", target ? target : "(none)");
-            mpv_free(target);
             if (purple > (W * H) / 2) die("mostly purple: renderer signalled failure");
         }
     }

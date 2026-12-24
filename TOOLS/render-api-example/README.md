@@ -54,7 +54,8 @@ among them), and `mpv_vulkan_fbo.signal_semaphore` must be set so the
 application can tell when rendering has finished. mpv logs which feature is
 missing when the import fails.
 
-`TEST_PRIM` and `TEST_TRC` declare the target's colour space, as
-`pl_color_primaries` and `pl_color_transfer` values; `6` and `12` are BT.2020
-PQ. The test prints `video-target-params` for the last frame, which shows what
-mpv rendered for.
+`TEST_OPTS` sets mpv options, as `name=value` pairs separated by `;`. The
+render API has no display to take a colour space from, so an HDR target is
+declared with mpv's own options:
+
+    TEST_OPTS='target-prim=bt.2020;target-trc=pq' ./render_test_vk test.mkv
